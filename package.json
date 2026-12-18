@@ -1,9 +1,10 @@
 {
   "name": "asisten-pembukuan",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Backend API pembukuan Pisang Keju Kaisar dengan forecasting ML dan asisten Gemini AI",
+  "main": "server.js",
   "scripts": {
+    "start": "node server.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

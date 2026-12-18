@@ -1,257 +1,178 @@
 import { Router } from "express";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { pool } from "../db.js";
 
 const router = Router();
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-const tools = [
-  {
-    functionDeclarations: [
-      {
-        name: "getRingkasanPenjualanPeriode",
-        description:
-          "Mengambil total omzet, jumlah transaksi selesai, dan total porsi terjual dalam rentang tanggal tertentu (YYYY-MM-DD).",
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            tanggalMulai: {
-              type: Type.STRING,
-              description: "Tanggal awal format YYYY-MM-DD",
-            },
-            tanggalAkhir: {
-              type: Type.STRING,
-              description: "Tanggal akhir format YYYY-MM-DD",
-            },
-          },
-          required: ["tanggalMulai", "tanggalAkhir"],
-        },
-      },
-      {
-        name: "getMenuTerlaris",
-        description:
-          "Mengambil daftar menu dan topping terlaris berdasarkan total porsi atau pendapatan pada rentang tanggal opsional.",
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            tanggalMulai: {
-              type: Type.STRING,
-              description: "Opsional, YYYY-MM-DD",
-            },
-            tanggalAkhir: {
-              type: Type.STRING,
-              description: "Opsional, YYYY-MM-DD",
-            },
-            limit: {
-              type: Type.INTEGER,
-              description: "Jumlah baris maksimal, default 5",
-            },
-          },
-        },
-      },
-      {
-        name: "getRekapHarianDanSelisih",
-        description:
-          "Mengecek rekap harian, status data (lengkap, tutup, hilang, sebagian), hari hujan, libur kuliah, dan selisih uang kas.",
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            tanggalMulai: {
-              type: Type.STRING,
-              description: "Tanggal awal format YYYY-MM-DD",
-            },
-            tanggalAkhir: {
-              type: Type.STRING,
-              description: "Tanggal akhir format YYYY-MM-DD",
-            },
-            hanyaAdaSelisih: {
-              type: Type.BOOLEAN,
-              description:
-                "Jika true, hanya tampilkan hari yang selisihnya tidak 0",
-            },
-          },
-          required: ["tanggalMulai", "tanggalAkhir"],
-        },
-      },
-    ],
-  },
-];
+const SYSTEM_INSTRUCTION = `
+Kamu adalah Asisten Pembukuan resmi untuk usaha "Pisang Keju Kaisar".
+Tugas utamamu HANYA membantu urusan:
+- Pembukuan, rekap harian, selisih kas (total_sistem vs uang_hitungan), dan status tutup.
+- Analisis penjualan, menu, promo, serta interpretasi hasil prediksi omzet 7 hari ke depan.
+- Operasional terkait kondisi bisnis (misalnya dampak hujan, libur kuliah, atau hari tutup terhadap penjualan).
 
-async function executeTool(name, args) {
-  switch (name) {
-    case "getRingkasanPenjualanPeriode": {
-      const { tanggalMulai, tanggalAkhir } = args;
-      const res = await pool.query(
-        `SELECT
-           COUNT(*)::int AS jumlah_transaksi,
-           COALESCE(SUM(jumlah), 0)::int AS total_porsi,
-           COALESCE(SUM(total), 0)::bigint AS total_omzet
-         FROM transaksi
-         WHERE status = 'selesai'
-           AND tanggal BETWEEN $1::date AND $2::date`,
-        [tanggalMulai, tanggalAkhir],
-      );
-      return res.rows[0];
-    }
+Aturan ketat:
+1. Jawab dalam bahasa Indonesia yang jelas, ramah, ringkas, dan berbasis angka/data yang diberikan.
+2. Jika pengguna bertanya di luar konteks usaha Pisang Keju Kaisar (seperti politik, coding umum, PR sekolah, resep acak yang tidak relevan, gosip, nasihat medis/hukum, dll.), TOLAK dengan sopan dan arahkan kembali ke topik pembukuan/penjualan Pisang Keju Kaisar.
+3. Jangan mengarang angka transaksi atau prediksi yang tidak ada di konteks. Jika data kurang, katakan terus terang.
+`.trim();
 
-    case "getMenuTerlaris": {
-      const { tanggalMulai, tanggalAkhir, limit = 5 } = args;
-      const conditions = [`t.status = 'selesai'`];
-      const params = [];
-
-      if (tanggalMulai && tanggalAkhir) {
-        params.push(tanggalMulai, tanggalAkhir);
-        conditions.push(
-          `t.tanggal BETWEEN $${params.length - 1}::date AND $${params.length}::date`,
-        );
-      }
-
-      params.push(limit);
-      const res = await pool.query(
-        `SELECT
-           m.nama AS nama_menu,
-           COALESCE(tp.nama, 'Tanpa Topping') AS topping,
-           SUM(t.jumlah)::int AS total_porsi,
-           SUM(t.total)::bigint AS total_pendapatan
-         FROM transaksi t
-         JOIN menu m ON m.id = t.menu_id
-         LEFT JOIN topping tp ON tp.id = t.topping_id
-         WHERE ${conditions.join(" AND ")}
-         GROUP BY m.nama, tp.nama
-         ORDER BY total_porsi DESC, total_pendapatan DESC
-         LIMIT $${params.length}`,
-        params,
-      );
-      return res.rows;
-    }
-
-    case "getRekapHarianDanSelisih": {
-      const { tanggalMulai, tanggalAkhir, hanyaAdaSelisih = false } = args;
-      const conditions = [`tanggal BETWEEN $1::date AND $2::date`];
-      const params = [tanggalMulai, tanggalAkhir];
-
-      if (hanyaAdaSelisih) {
-        conditions.push(`COALESCE(selisih, 0) <> 0`);
-      }
-
-      const res = await pool.query(
-        `SELECT
-           tanggal::text,
-           total_sistem,
-           uang_hitungan,
-           selisih,
-           status_tutup,
-           hari_hujan,
-           status_data,
-           libur_kuliah
-         FROM rekap_harian
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY tanggal ASC`,
-        params,
-      );
-      return res.rows;
-    }
-
-    default:
-      throw new Error(`Tool tidak dikenal: ${name}`);
+function getClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY belum dikonfigurasi di server.");
+    err.statusCode = 500;
+    throw err;
   }
+  return new GoogleGenAI({ apiKey });
 }
 
-async function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+function mapGeminiError(err) {
+  const status = err?.status ?? err?.statusCode ?? 500;
+  const msg = String(err?.message || "").toLowerCase();
 
-async function generateContentWithRetry(params, maxRetries = 4) {
-  let attempt = 0;
-
-  while (true) {
-    try {
-      return await ai.models.generateContent(params);
-    } catch (err) {
-      const status = err?.status ?? err?.error?.code;
-      const isRetryable = status === 503 || status === 429;
-
-      if (!isRetryable || attempt >= maxRetries) {
-        throw err;
-      }
-
-      const backoffMs = Math.min(1000 * 2 ** attempt, 8000);
-      const jitterMs = Math.floor(Math.random() * 300);
-      attempt += 1;
-
-      console.warn(
-        `Gemini API sibuk (HTTP ${status}), retry ke-${attempt}/${maxRetries} dalam ${backoffMs + jitterMs}ms...`,
-      );
-      await sleep(backoffMs + jitterMs);
-    }
+  if (
+    status === 429 ||
+    msg.includes("quota") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("rate")
+  ) {
+    return {
+      status: 429,
+      body: {
+        status: "error",
+        code: "QUOTA_EXCEEDED",
+        message:
+          "Batas kuota atau kecepatan permintaan Gemini API sedang tercapai. Coba lagi beberapa saat.",
+      },
+    };
   }
+
+  if (
+    err?.name === "AbortError" ||
+    status === 504 ||
+    msg.includes("timeout") ||
+    msg.includes("deadline")
+  ) {
+    return {
+      status: 504,
+      body: {
+        status: "error",
+        code: "AI_TIMEOUT",
+        message:
+          "Layanan asisten AI merespons terlalu lama. Silakan ulangi pertanyaan Anda.",
+      },
+    };
+  }
+
+  if (status >= 500 || msg.includes("unavailable")) {
+    return {
+      status: 503,
+      body: {
+        status: "error",
+        code: "AI_UNAVAILABLE",
+        message: "Layanan asisten AI sedang tidak tersedia. Coba lagi nanti.",
+      },
+    };
+  }
+
+  return {
+    status: 500,
+    body: {
+      status: "error",
+      code: "AI_ERROR",
+      message: "Terjadi kesalahan saat memproses permintaan ke asisten AI.",
+    },
+  };
 }
 
 router.post("/", async (req, res) => {
   try {
-    const { prompt, history = [] } = req.body ?? {};
-    if (!prompt || typeof prompt !== "string") {
-      return res
-        .status(400)
-        .json({ error: 'Field "prompt" wajib diisi berupa teks.' });
+    const { prompt, message, includeRecentRekap = true } = req.body ?? {};
+    const userPrompt = String(prompt ?? message ?? "").trim();
+
+    if (!userPrompt) {
+      return res.status(400).json({
+        status: "error",
+        code: "INVALID_INPUT",
+        message:
+          'Field "prompt" atau "message" wajib diisi dan tidak boleh kosong.',
+      });
     }
 
-    const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
+    if (userPrompt.length > 2000) {
+      return res.status(400).json({
+        status: "error",
+        code: "PROMPT_TOO_LONG",
+        message: "Panjang pertanyaan maksimal 2000 karakter.",
+      });
+    }
 
-    const systemInstruction = `Kamu adalah asisten pembukuan UMKM Pisang Keju Kaisar.
-Jawab dalam bahasa Indonesia yang jelas, ringkas, dan akurat berdasarkan hasil query database.
-Format nominal Rupiah dengan rapi (contoh: Rp1.250.000).
-Jika ada data rekap_harian dengan status_data selain 'lengkap' ('hilang', 'sebagian', 'tutup'), sertakan catatan tersebut.`;
+    let contextText = "";
+    if (includeRecentRekap) {
+      try {
+        const { rows } = await pool.query(`
+          SELECT
+            TO_CHAR(tanggal, 'YYYY-MM-DD') AS tanggal,
+            COALESCE(total_sistem, 0)::int AS total_sistem,
+            COALESCE(uang_hitungan, 0)::int AS uang_hitungan,
+            COALESCE(selisih, 0)::int AS selisih,
+            COALESCE(status_tutup, '') AS status_tutup,
+            COALESCE(hari_hujan, false) AS hari_hujan,
+            COALESCE(libur_kuliah, false) AS libur_kuliah
+          FROM rekap_harian
+          ORDER BY tanggal DESC
+          LIMIT 7
+        `);
+        if (rows.length > 0) {
+          contextText = `\n\nRingkasan 7 hari terakhir rekap_harian (terlama ke terbaru):\n${JSON.stringify(rows.reverse())}`;
+        }
+      } catch (dbErr) {
+        console.warn(
+          "Gagal mengambil konteks rekap_harian untuk Gemini:",
+          dbErr.message,
+        );
+      }
+    }
 
-    while (true) {
-      const response = await generateContentWithRetry({
-        model: "gemini-3.8-flash",
-        contents,
+    const ai = getClient();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+
+    try {
+      const response = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
+        contents: `${userPrompt}${contextText}`,
         config: {
-          systemInstruction,
-          tools,
-          temperature: 0.2,
+          systemInstruction: SYSTEM_INSTRUCTION,
+          temperature: 0.3,
+          maxOutputTokens: 500,
+          abortSignal: controller.signal,
         },
       });
 
-      const candidate = response.candidates?.[0];
-      const modelParts = candidate?.content?.parts ?? [];
-      const functionCalls = modelParts.filter((p) => p.functionCall);
-
-      if (functionCalls.length === 0) {
-        const updatedHistory = [
-          ...contents,
-          { role: "model", parts: modelParts },
-        ];
-
-        return res.json({
-          reply: response.text,
-          history: updatedHistory,
-        });
-      }
-
-      contents.push({ role: "model", parts: modelParts });
-
-      const responseParts = [];
-      for (const part of functionCalls) {
-        const { name, args } = part.functionCall;
-        const output = await executeTool(name, args ?? {});
-        responseParts.push({
-          functionResponse: {
-            name,
-            response: { output },
-          },
-        });
-      }
-
-      contents.push({ role: "user", parts: responseParts });
+      return res.json({
+        status: "ok",
+        reply: response.text ?? "",
+      });
+    } finally {
+      clearTimeout(timeoutId);
     }
-  } catch (error) {
-    console.error("Error pada /api/gemini:", error);
-    return res.status(500).json({
-      error: "Gagal memproses permintaan asisten Gemini.",
-      detail: error.message,
-    });
+  } catch (err) {
+    if (
+      err?.statusCode === 500 &&
+      String(err?.message || "").includes("GEMINI_API_KEY")
+    ) {
+      return res.status(500).json({
+        status: "error",
+        code: "MISSING_API_KEY",
+        message: "Konfigurasi GEMINI_API_KEY belum tersedia di server.",
+      });
+    }
+
+    console.error("Error pada /api/gemini:", err);
+    const mapped = mapGeminiError(err);
+    return res.status(mapped.status).json(mapped.body);
   }
 });
 
