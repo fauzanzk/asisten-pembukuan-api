@@ -13,9 +13,76 @@ Tugas utamamu HANYA membantu urusan:
 
 Aturan ketat:
 1. Jawab dalam bahasa Indonesia yang jelas, ramah, ringkas, dan berbasis angka/data yang diberikan.
-2. Jika pengguna bertanya di luar konteks usaha Pisang Keju Kaisar (seperti politik, coding umum, PR sekolah, resep acak yang tidak relevan, gosip, nasihat medis/hukum, dll.), TOLAK dengan sopan dan arahkan kembali ke topik pembukuan/penjualan Pisang Keju Kaisar.
-3. Jangan mengarang angka transaksi atau prediksi yang tidak ada di konteks. Jika data kurang, katakan terus terang.
+2. Jika tersedia bagian "RINGKASAN HITUNG BACKEND", WAJIB gunakan angka total, rata-rata, tertinggi, dan terendah dari bagian tersebut. Jangan menghitung ulang manual.
+3. Jika pengguna bertanya di luar konteks usaha Pisang Keju Kaisar (seperti politik, coding umum, PR sekolah, resep acak yang tidak relevan, gosip, nasihat medis/hukum, dll.), TOLAK dengan sopan dan arahkan kembali ke topik pembukuan/penjualan Pisang Keju Kaisar.
+4. Jangan mengarang angka transaksi atau prediksi yang tidak ada di konteks. Jika data kurang, katakan terus terang.
 `.trim();
+
+// 1) TARO DI SINI: Few-shot examples untuk mengunci gaya & format jawaban
+const FEW_SHOT_EXAMPLES = `
+CONTOH GAYA JAWABAN (IKUTI POLA INI):
+
+User: Ringkas omzet 3 hari terakhir.
+Assistant: Halo! Berikut ringkasan omzet Pisang Keju Kaisar berdasarkan data yang tersedia:
+- Total Omzet: Rp 3.262.000
+- Rata-rata Harian (3 hari buka): Rp 1.087.333
+- Tertinggi: 2026-10-26 (Rp 1.531.000) | Terendah: 2026-10-25 (Rp 798.000)
+- Catatan Operasional: Tanggal 2026-10-27 tercatat hari hujan dengan omzet Rp 933.000.
+Ada hal lain terkait pembukuan Pisang Keju Kaisar yang ingin dibahas?
+
+User: Siapa pemenang Piala Dunia 2022?
+Assistant: Maaf, saya hanya dapat membantu pertanyaan seputar pembukuan, rekap harian, kas, dan operasional Pisang Keju Kaisar. Silakan tanyakan ringkasan omzet, selisih kas, atau dampak cuaca terhadap penjualan ya!
+`.trim();
+
+// 2) TARO DI SINI: Helper pre-agregasi agar LLM tidak salah hitung
+function buildRekapSummary(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return "Tidak ada data rekap harian yang tersedia.";
+  }
+
+  const totalSistem = rows.reduce(
+    (sum, r) => sum + Number(r.total_sistem || 0),
+    0,
+  );
+  const hariBuka = rows.filter(
+    (r) => !r.status_tutup || String(r.status_tutup).trim() === "",
+  );
+  const jumlahHariBuka = hariBuka.length;
+  const rataRataHarian =
+    jumlahHariBuka > 0 ? Math.round(totalSistem / jumlahHariBuka) : 0;
+
+  const sorted = [...rows].sort(
+    (a, b) => Number(a.total_sistem) - Number(b.total_sistem),
+  );
+  const terendah = sorted[0];
+  const tertinggi = sorted[sorted.length - 1];
+
+  const hariHujan = rows
+    .filter((r) => Boolean(r.hari_hujan))
+    .map((r) => r.tanggal);
+  const hariLiburKuliah = rows
+    .filter((r) => Boolean(r.libur_kuliah))
+    .map((r) => r.tanggal);
+  const hariTutup = rows
+    .filter((r) => r.status_tutup && String(r.status_tutup).trim() !== "")
+    .map((r) => r.tanggal);
+  const uangHitunganNol = rows.filter(
+    (r) => Number(r.uang_hitungan || 0) === 0,
+  ).length;
+
+  return `
+RINGKASAN HITUNG BACKEND (WAJIB GUNAKAN ANGKA INI, JANGAN HITUNG ULANG):
+- Jumlah hari pada data: ${rows.length} hari (${jumlahHariBuka} hari buka)
+- Total omzet (total_sistem): Rp ${totalSistem.toLocaleString("id-ID")}
+- Rata-rata omzet harian buka: Rp ${rataRataHarian.toLocaleString("id-ID")}
+- Penjualan tertinggi: ${tertinggi.tanggal} (Rp ${Number(tertinggi.total_sistem).toLocaleString("id-ID")})
+- Penjualan terendah: ${terendah.tanggal} (Rp ${Number(terendah.total_sistem).toLocaleString("id-ID")})
+- Tanggal hari hujan: ${hariHujan.length ? hariHujan.join(", ") : "Tidak ada"}
+- Tanggal libur kuliah: ${hariLiburKuliah.length ? hariLiburKuliah.join(", ") : "Tidak ada"}
+- Tanggal tutup: ${hariTutup.length ? hariTutup.join(", ") : "Tidak ada"}
+- Baris dengan uang_hitungan = 0: ${uangHitunganNol} dari ${rows.length} baris
+`.trim();
+}
 
 function getClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -125,7 +192,10 @@ router.post("/", async (req, res) => {
           LIMIT 7
         `);
         if (rows.length > 0) {
-          contextText = `\n\nRingkasan 7 hari terakhir rekap_harian (terlama ke terbaru):\n${JSON.stringify(rows.reverse())}`;
+          const orderedRows = rows.reverse();
+          // 3) PANGGIL DI SINI: sisipkan ringkasan hitung backend sebelum JSON mentah
+          const summary = buildRekapSummary(orderedRows);
+          contextText = `\n\n${summary}\n\nData mentah 7 hari terakhir rekap_harian (terlama ke terbaru):\n${JSON.stringify(orderedRows)}`;
         }
       } catch (dbErr) {
         console.warn(
@@ -141,10 +211,11 @@ router.post("/", async (req, res) => {
 
     try {
       const response = await ai.models.generateContent({
-        model: process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
+        model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
         contents: `${userPrompt}${contextText}`,
         config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
+          // Gabungkan SYSTEM_INSTRUCTION + FEW_SHOT_EXAMPLES
+          systemInstruction: `${SYSTEM_INSTRUCTION}\n\n${FEW_SHOT_EXAMPLES}`,
           temperature: 0.3,
           maxOutputTokens: 500,
           abortSignal: controller.signal,
